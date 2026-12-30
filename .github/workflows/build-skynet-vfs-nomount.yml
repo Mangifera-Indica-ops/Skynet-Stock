@@ -1,0 +1,568 @@
+name: Build Skynet 17R Kernel (BakaSU + SUSFS v2.4.0 + VFS Nomount)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_dtbo:
+        description: "Generate and pack dtbo.img for curtana, joyeuse, gram, excalibur"
+        required: true
+        default: true
+        type: boolean
+      use_thinlto:
+        description: "Prefer ThinLTO if supported to reduce CI link time and RAM"
+        required: true
+        default: false
+        type: boolean
+
+env:
+  UPSTREAM_REF: "JGRyuuTB/Skynet-Stock@10fb70fbc8fb"
+  SKYNET_UTS_RELEASE: "5.10.357-Skynet-17R-Openela"
+  SUSFS_PATCH_REPO: "https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git"
+  SUSFS_PATCH_COMMIT: "9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b"
+  SUSFS_UPSTREAM_REF: "simonpunk/susfs4ksu@cfa08c385724de6a7c172a0e024b69ca3cd92953"
+  BAKASU_REPO: "https://github.com/Baka-SU/BakaSU.git"
+  BAKASU_COMMIT: "177b01445693d697d8d0bfb03b9a07debbdd9053"
+  NOMOUNT_REPO: "https://github.com/maxsteeel/nomount.git"
+  NOMOUNT_COMMIT: "06869b2f047f14453ebe039e548ebba213f5b8eb"
+  AK3_REPO: "https://github.com/Michikoextv2/AnyKernel3-miatoll.git"
+  AK3_COMMIT: "0b19c86520b2d201c0821ca3917d8cb0a4dfbddf"
+  CLANG_URL: "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst"
+  MIATOLL_DEFCONFIG: "vendor/xiaomi/miatoll_defconfig"
+
+jobs:
+  build-skynet-vfs-nomount:
+    name: "miatoll (5.10.357-Skynet-17R-Openela / BakaSU + SUSFS v2.4.0 + VFS Nomount)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Free Disk Space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache
+          sudo rm -rf /usr/local/share/boost
+          sudo apt-get clean
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Checkout Skynet Source Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ca-certificates ccache cpio curl \
+            device-tree-compiler flex git libelf-dev libssl-dev lz4 \
+            patch python3 unzip zip zstd \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          git config --global --add safe.directory '*'
+
+      - name: Download Neutron Clang Toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL "$CLANG_URL" | tar --zstd -xf - -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/clang/bin/clang" --version | head -n 2
+
+      - name: Record Source Version & Commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          REPO_SHA=$(git rev-parse HEAD)
+          VER=$(grep -E '^VERSION =' Makefile | awk '{print $3}')
+          PATCHLVL=$(grep -E '^PATCHLEVEL =' Makefile | awk '{print $3}')
+          SUBLVL=$(grep -E '^SUBLEVEL =' Makefile | awk '{print $3}')
+          EXTRA=$(grep -E '^EXTRAVERSION =' Makefile | awk '{print $3}')
+          FULL_VER="${VER}.${PATCHLVL}.${SUBLVL}${EXTRA}"
+          echo "REPO_SHA=${REPO_SHA}" >> "$GITHUB_ENV"
+          echo "KERNEL_FULL_VERSION=${FULL_VER}" >> "$GITHUB_ENV"
+          echo "[+] Repo commit: ${REPO_SHA}"
+          echo "[+] Underlying source version (kept intact): ${FULL_VER}"
+
+      - name: Clone JackA1ltman SUSFS v2.4.0 4.14 Backend Patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/susfs-patches"
+          git -C "$RUNNER_TEMP/susfs-patches" fetch --depth=1 "$SUSFS_PATCH_REPO" "$SUSFS_PATCH_COMMIT"
+          git -C "$RUNNER_TEMP/susfs-patches" checkout --detach FETCH_HEAD
+          test -f "$RUNNER_TEMP/susfs-patches/Patches/Patch/susfs_patch_to_4.14.patch"
+          test -f "$RUNNER_TEMP/susfs-patches/Patches/susfs_inline_hook_patches.sh"
+          echo "[+] Fetched JackA1ltman/NonGKI_Kernel_Build_2nd@${SUSFS_PATCH_COMMIT}"
+
+      - name: Integrate BakaSU Driver (no .gitmodules; direct clone + symlink)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          git init KernelSU
+          git -C KernelSU fetch --depth=1 "$BAKASU_REPO" "$BAKASU_COMMIT"
+          git -C KernelSU checkout --detach FETCH_HEAD
+          ln -sfn "../KernelSU/kernel" "drivers/kernelsu"
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          echo "[+] Integrated Baka-SU/BakaSU @ ${BAKASU_COMMIT}"
+
+      - name: Apply SUSFS v2.4.0 Backend, Inline Hooks, and Skynet 17R Spoof Patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          PATCH_414="$RUNNER_TEMP/susfs-patches/Patches/Patch/susfs_patch_to_4.14.patch"
+          INLINE_SH="$RUNNER_TEMP/susfs-patches/Patches/susfs_inline_hook_patches.sh"
+
+          echo "[+] Applying susfs_patch_to_4.14.patch (Option A - JackA1ltman 4.14 port)..."
+          # On Skynet-Stock@10fb70fbc8fb, 20/22 files apply cleanly (including fs/proc/fd.c).
+          # Only fs/stat.c hunk #2 (past IS_VENDOR_HIDDEN) and kernel/sys.c hunk #4 (around CONFIG_FAKE_UNAME_NONE)
+          # need verbatim re-anchoring via the companion patches below.
+          patch -p1 --forward < "$PATCH_414" || true
+
+          if [[ -f "fs/stat.c.rej" ]]; then
+            echo "[+] Applying verbatim re-anchored fs/stat.c hunk #2 patch..."
+            patch -p1 < patches/fs-stat-susfs-v2.4.0.patch
+            rm -f fs/stat.c.rej
+          fi
+
+          if [[ -f "kernel/sys.c.rej" ]]; then
+            echo "[+] Applying verbatim re-anchored kernel/sys.c hunk #4 patch..."
+            patch -p1 < patches/kernel-sys-susfs-v2.4.0.patch
+            rm -f kernel/sys.c.rej
+          fi
+
+          find . -type f -name "*.orig" -delete
+          REJS=$(find . -type f -name "*.rej")
+          if [[ -n "$REJS" ]]; then
+            echo "::error::Unresolved patch reject files found:"
+            echo "$REJS"
+            exit 1
+          fi
+
+          echo "[+] Applying JackA1ltman SUSFS inline/manual hook script (CONFIG_KPROBES disabled)..."
+          bash "$INLINE_SH"
+
+          echo "[+] Fixing ksu_handle_sys_read 3-arg signature in fs/read_write.c for BakaSU..."
+          patch -p1 < patches/fs-read-write-ksu-sys-read-args.patch
+
+          echo "[+] Updating SKYNET_UTS_RELEASE in init/version.c (17S -> 17R)..."
+          patch -p1 < patches/init-version-skynet-17r.patch
+
+          find . -type f -name "*.orig" -delete
+          REJS=$(find . -type f -name "*.rej")
+          if [[ -n "$REJS" ]]; then
+            echo "::error::Unresolved patch reject files after patch steps:"
+            echo "$REJS"
+            exit 1
+          fi
+
+          echo "[+] All SUSFS v2.4.0 backend, inline hook, and Skynet 17R patches applied cleanly (0 rejects)."
+
+      - name: Integrate Upstream VFS NoMount (maxsteeel/nomount @ dev)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          curl -fsSL "https://raw.githubusercontent.com/maxsteeel/nomount/${NOMOUNT_COMMIT}/kernel/setup.sh" | sh -s "$NOMOUNT_COMMIT"
+
+          test -L fs/nomount
+          test -f fs/nomount/Kconfig
+          test -f fs/nomount/Makefile
+          test -f fs/nomount/nomount.c
+          test -f fs/nomount/nomount.h
+          grep -q 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig
+
+          REJS=$(find . -type f -name "*.rej")
+          if [[ -n "$REJS" ]]; then
+            echo "::error::Unresolved patch reject files after NoMount integration:"
+            echo "$REJS"
+            exit 1
+          fi
+
+          echo "[+] Integrated maxsteeel/nomount @ $(git -C NoMount rev-parse HEAD) cleanly (0 rejects)."
+
+      - name: Strictly Verify Skynet 17R Spoof, SUSFS v2.4.0, BakaSU Hooks, and VFS NoMount Source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          echo "=== 1. Skynet 17R Spoof & Zero Mango/5.15 Leak ==="
+          grep -qx '#define SKYNET_UTS_RELEASE "5.10.357-Skynet-17R-Openela"' init/version.c
+          if grep -qiE 'mango|5\.15\.167' init/version.c; then
+            echo "::error::Mango/5.15 string leaked into init/version.c!"
+            exit 1
+          fi
+          grep -qx 'VERSION = 4' Makefile
+          grep -qx 'PATCHLEVEL = 14' Makefile
+          grep -qx 'SUBLEVEL = 357' Makefile
+          grep -qx 'EXTRAVERSION = -openela' Makefile
+          echo "[OK] init/version.c reports 5.10.357-Skynet-17R-Openela; Makefile remains 4.14.357-openela."
+
+          echo "=== 2. SUSFS v2.4.0 Backend Verification ==="
+          grep -n '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          grep -rn 'susfs_is_uname_spoof_buffer_set' fs/susfs.c kernel/sys.c scripts/kallsyms.c
+          grep -rn 'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' block/ioprio.c fs/susfs.c
+          grep -q 'IS_VENDOR_HIDDEN' fs/stat.c
+          grep -q 'CONFIG_FAKE_UNAME_NONE' kernel/sys.c
+
+          echo "=== 3. VFS NoMount Source & Kconfig Verification ==="
+          grep -q '^config NOMOUNT$' fs/nomount/Kconfig
+          grep -q 'select KEYS' fs/nomount/Kconfig
+          grep -q 'fs_initcall(nomount_init)' fs/nomount/nomount.c
+          grep -q '#define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h
+          grep -q 'NM_HAS_KSTAT_ATTRIBUTES' fs/nomount/Makefile
+          test -z "$(find . -type f -name '*.rej')"
+          echo "[OK] VFS NoMount source & Kconfig verified (0 .rej files)."
+
+          echo "=== 4. Verify All 8 Inline Hook Signatures Against BakaSU Source ==="
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+
+          def read(rel):
+              return (root / rel).read_text(encoding="utf-8", errors="ignore")
+
+          def check_def(file_rel, sig_regex, label):
+              txt = read(file_rel)
+              if not re.search(sig_regex, txt, re.M):
+                  print(f"FAIL [BakaSU def missing]: {label} in {file_rel}")
+                  sys.exit(1)
+              print(f"OK   [BakaSU def]: {label}")
+
+          def check_call(file_rel, expected_substr, label):
+              txt = read(file_rel)
+              if expected_substr not in txt:
+                  print(f"FAIL [Kernel hook missing/mismatch]: {label} -> '{expected_substr}' not found in {file_rel}")
+                  sys.exit(1)
+              print(f"OK   [Kernel hook]: {label} in {file_rel}")
+
+          # 1-3: fs/exec.c
+          check_def("drivers/kernelsu/feature/sucompat.c",
+                    r"int\s+ksu_handle_execveat\s*\(\s*int\s*\*fd,\s*struct\s+filename\s*\*\*filename_ptr,\s*void\s*\*argv,\s*void\s*\*envp,\s*int\s*\*flags\s*\)",
+                    "ksu_handle_execveat(5 args)")
+          check_def("drivers/kernelsu/feature/sucompat.c",
+                    r"int\s+ksu_handle_execveat_sucompat\s*\(\s*int\s*\*fd,\s*struct\s+filename\s*\*\*filename_ptr,\s*void\s*\*argv,\s*void\s*\*envp,\s*int\s*\*flags\s*\)",
+                    "ksu_handle_execveat_sucompat(5 args)")
+          check_def("drivers/kernelsu/feature/sucompat.c",
+                    r"int\s+ksu_handle_post_execveat_sucompat\s*\(\s*int\s*\*fd,\s*struct\s+filename\s*\*\*filename_ptr,\s*void\s*\*argv,\s*void\s*\*envp,\s*int\s*\*flags,\s*int\s*\*retval\s*\)",
+                    "ksu_handle_post_execveat_sucompat(6 args)")
+          check_call("fs/exec.c", "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags)", "fs/exec.c execveat call")
+          check_call("fs/exec.c", "ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags)", "fs/exec.c execveat_sucompat call")
+          check_call("fs/exec.c", "ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval)", "fs/exec.c post_execveat_sucompat call")
+
+          # 4: fs/open.c
+          check_def("drivers/kernelsu/feature/sucompat.c",
+                    r"int\s+ksu_handle_faccessat\s*\(\s*int\s*\*dfd,\s*struct\s+filename\s*\*\*filename,\s*int\s*\*mode,\s*int\s*\*__unused_flags\s*\)",
+                    "ksu_handle_faccessat(4 args)")
+          check_call("fs/open.c", "ksu_handle_faccessat(&dfd, &fname, &mode, NULL)", "fs/open.c faccessat call")
+
+          # 5: fs/read_write.c (fixed by fs-read-write-ksu-sys-read-args.patch)
+          check_def("drivers/kernelsu/runtime/ksud_integration.c",
+                    r"int\s+ksu_handle_sys_read\s*\(\s*unsigned\s+int\s+fd,\s*char\s+__user\s*\*\*buf_ptr,\s*size_t\s*\*count_ptr\s*\)",
+                    "ksu_handle_sys_read(3 args)")
+          check_call("fs/read_write.c", "ksu_handle_sys_read(fd, &buf, &count)", "fs/read_write.c sys_read 3-arg call")
+
+          # 6: fs/stat.c (stat + vfs_fstat)
+          check_def("drivers/kernelsu/feature/sucompat.c",
+                    r"int\s+ksu_handle_stat\s*\(\s*int\s*\*dfd,\s*struct\s+filename\s*\*\*filename,\s*int\s*\*flags\s*\)",
+                    "ksu_handle_stat(3 args)")
+          check_def("drivers/kernelsu/runtime/ksud_integration.c",
+                    r"void\s+ksu_handle_vfs_fstat\s*\(\s*int\s+fd,\s*loff_t\s*\*kstat_size_ptr\s*\)",
+                    "ksu_handle_vfs_fstat(2 args)")
+          check_call("fs/stat.c", "ksu_handle_stat(&dfd, &fname, &flags)", "fs/stat.c stat call")
+          check_call("fs/stat.c", "ksu_handle_vfs_fstat(fd, &stat->size)", "fs/stat.c vfs_fstat call")
+
+          # 7: drivers/input/input.c
+          check_def("drivers/kernelsu/runtime/ksud_integration.c",
+                    r"int\s+ksu_handle_input_handle_event\s*\(\s*unsigned\s+int\s*\*type,\s*unsigned\s+int\s*\*code,\s*int\s*\*value\s*\)",
+                    "ksu_handle_input_handle_event(3 args)")
+          check_call("drivers/input/input.c", "ksu_handle_input_handle_event(&type, &code, &value)", "drivers/input/input.c input call")
+
+          # 8: kernel/reboot.c & kernel/sys.c
+          check_def("drivers/kernelsu/supercall/supercall.c",
+                    r"int\s+ksu_handle_sys_reboot\s*\(\s*int\s+magic1,\s*int\s+magic2,\s*unsigned\s+int\s+cmd,\s*void\s+__user\s*\*\*arg\s*\)",
+                    "ksu_handle_sys_reboot(4 args)")
+          check_call("kernel/reboot.c", "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg)", "kernel/reboot.c reboot call")
+
+          check_def("drivers/kernelsu/hook/setuid_hook.c",
+                    r"int\s+ksu_handle_setresuid\s*\(\s*uid_t\s+ruid,\s*uid_t\s+euid,\s*uid_t\s+suid\s*\)",
+                    "ksu_handle_setresuid(3 args)")
+          check_call("kernel/sys.c", "ksu_handle_setresuid(ruid, euid, suid)", "kernel/sys.c setresuid call")
+
+          # Static keys & allowlist helper
+          check_def("drivers/kernelsu/runtime/ksud_integration.c", r"DEFINE_STATIC_KEY_TRUE\(ksu_is_init_rc_hook_enabled\);", "ksu_is_init_rc_hook_enabled")
+          check_def("drivers/kernelsu/runtime/ksud_integration.c", r"DEFINE_STATIC_KEY_TRUE\(ksu_is_input_hook_enabled\);", "ksu_is_input_hook_enabled")
+          check_def("drivers/kernelsu/feature/sucompat.c", r"DEFINE_STATIC_KEY_TRUE\(ksu_su_compat_enabled\);", "ksu_su_compat_enabled")
+          check_def("drivers/kernelsu/policy/allowlist.c", r"bool\s+__ksu_is_allow_uid_for_current\s*\(\s*uid_t\s+uid\s*\)", "__ksu_is_allow_uid_for_current")
+
+          print("[+] All BakaSU inline hook signatures verified!")
+          PY
+
+      - name: Configure Kernel (miatoll_defconfig + BakaSU + SUSFS v2.4.0 + VFS NoMount)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" "$MIATOLL_DEFCONFIG"
+
+          # Enable BakaSU + SUSFS v2.4.0 backend + VFS NoMount (CONFIG_NOMOUNT=y, selects CONFIG_KEYS=y).
+          # Disable CONFIG_LLVM_POLLY (matching Skynet-Stock CI default for toolchains without Polly).
+          # Keep Skynet's CONFIG_LOCALVERSION="-SKYNET" and CONFIG_FAKE_UNAME_5_10=y intact.
+          # Keep CONFIG_KSU_SUSFS_SPOOF_UNAME=n because init/version.c hardcodes SKYNET_UTS_RELEASE.
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -d KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER \
+            -e NOMOUNT \
+            -e KEYS \
+            -e DEBUG_KERNEL \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL \
+            -d LLVM_POLLY
+
+          if [[ "${{ inputs.use_thinlto }}" == "true" ]]; then
+            if grep -q "config LTO_CLANG_THIN" arch/Kconfig; then
+              ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+            elif grep -q "config THINLTO" arch/Kconfig; then
+              ./scripts/config --file out/.config -e LTO_CLANG -e THINLTO
+            fi
+          fi
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verifying required CONFIG flags in out/.config ==="
+          for opt in \
+            CONFIG_KSU \
+            CONFIG_KSU_SUSFS \
+            CONFIG_KSU_SUSFS_SUS_PATH \
+            CONFIG_KSU_SUSFS_SUS_MOUNT \
+            CONFIG_KSU_SUSFS_SUS_KSTAT \
+            CONFIG_KSU_SUSFS_ENABLE_LOG \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            CONFIG_KSU_SUSFS_SUS_MAP \
+            CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
+            CONFIG_NOMOUNT \
+            CONFIG_KEYS \
+            CONFIG_DEBUG_KERNEL \
+            CONFIG_KALLSYMS \
+            CONFIG_KALLSYMS_ALL \
+            CONFIG_FAKE_UNAME_5_10 \
+            CONFIG_THREAD_INFO_IN_TASK; do
+            grep -qx "${opt}=y" out/.config || { echo "::error::Missing ${opt}=y in out/.config!"; exit 1; }
+            echo "  [OK] ${opt}=y"
+          done
+          grep -qx '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' out/.config || { echo "::error::CONFIG_KSU_SUSFS_SPOOF_UNAME should be disabled!"; exit 1; }
+          echo "  [OK] # CONFIG_KSU_SUSFS_SPOOF_UNAME is not set"
+          grep -qx 'CONFIG_LOCALVERSION="-SKYNET"' out/.config || { echo "::error::CONFIG_LOCALVERSION changed!"; exit 1; }
+          echo "  [OK] CONFIG_LOCALVERSION=\"-SKYNET\""
+          if grep -qiE 'mango|5\.15\.167' out/.config; then
+            echo "::error::Mango/5.15 leak detected in out/.config!"
+            exit 1
+          fi
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2.22
+        with:
+          key: skynet-17r-4.14-bakasu-susfs-2.4.0-nomount
+          max-size: 2G
+
+      - name: Build Image.gz-dtb and DTBs (LLVM=1 + Skynet 17R + VFS NoMount)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          make -j"$(nproc --all)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC="ccache clang" \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            READELF=llvm-readelf \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            DTC_EXT=/usr/bin/dtc \
+            Image.gz-dtb dtbs 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+          test -f out/arch/arm64/boot/Image.gz-dtb
+
+          echo "=== Verifying Built Skynet 17R linux_banner (Zero Mango/5.15 Leak) ==="
+          LINUX_BANNER=$(strings out/arch/arm64/boot/Image | grep -m1 "^Linux version ${SKYNET_UTS_RELEASE} " || true)
+          echo "Image linux_banner: ${LINUX_BANNER}"
+          [[ "$LINUX_BANNER" == "Linux version ${SKYNET_UTS_RELEASE} "* ]] || { echo "::error::linux_banner does not report ${SKYNET_UTS_RELEASE}!"; exit 1; }
+          if strings out/arch/arm64/boot/Image | grep -qiE 'MangoKernel|5\.15\.167-android13-8-Mango'; then
+            echo "::error::Mango/5.15 string leaked into built Image!"
+            exit 1
+          fi
+
+          echo "=== Verifying Linked SUSFS v2.4.0 and VFS NoMount Symbols ==="
+          test -f out/fs/nomount/nomount.o || { echo "::error::fs/nomount/nomount.o was not compiled!"; exit 1; }
+          llvm-nm out/vmlinux | grep -E "nomount_init$|nm_key_type$" || { echo "::error::NoMount symbols missing from vmlinux!"; exit 1; }
+          strings out/arch/arm64/boot/Image | grep -q "NoMount: Loaded successfully" || { echo "::error::NoMount banner string missing from built Image!"; exit 1; }
+          llvm-nm out/vmlinux | grep -E "susfs_init$" || true
+
+          echo "LINUX_BANNER_ACTUAL=${LINUX_BANNER}" >> "$GITHUB_ENV"
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Package AnyKernel3 Zip (curtana, joyeuse, gram, excalibur)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_BOOT="$GITHUB_WORKSPACE/out/arch/arm64/boot"
+          AK3_DIR="$RUNNER_TEMP/AnyKernel3"
+
+          git init "$AK3_DIR"
+          git -C "$AK3_DIR" fetch --depth=1 "$AK3_REPO" "$AK3_COMMIT"
+          git -C "$AK3_DIR" checkout --detach FETCH_HEAD
+
+          sed -i "s|^kernel\.string=.*|kernel.string=Skynet 17R - BakaSU + SUSFS v2.4.0 + VFS NoMount|" "$AK3_DIR/anykernel.sh"
+          rm -f "$AK3_DIR/banner"
+
+          for dev in miatoll curtana joyeuse gram excalibur; do
+            grep -q "=${dev}$" "$AK3_DIR/anykernel.sh" || { echo "::error::AnyKernel3 missing device check for ${dev}!"; exit 1; }
+          done
+          if grep -qiE 'mango|5\.15\.167' "$AK3_DIR/anykernel.sh"; then
+            echo "::error::Mango/5.15 string leaked into anykernel.sh!"
+            exit 1
+          fi
+
+          cp -fp "$OUT_BOOT/Image.gz-dtb" "$AK3_DIR/Image.gz-dtb"
+
+          if [[ "${{ inputs.build_dtbo }}" == "true" ]]; then
+            git clone --depth=1 https://android.googlesource.com/platform/system/libufdt "$RUNNER_TEMP/libufdt"
+            DTBOS=(
+              "$OUT_BOOT/dts/qcom/curtana-atoll-ab-idp-overlay.dtbo"
+              "$OUT_BOOT/dts/qcom/excalibur-atoll-ab-idp-overlay.dtbo"
+              "$OUT_BOOT/dts/qcom/gram-atoll-ab-idp-overlay.dtbo"
+              "$OUT_BOOT/dts/qcom/joyeuse-atoll-ab-idp-overlay.dtbo"
+            )
+            FOUND_DTBOS=()
+            for d in "${DTBOS[@]}"; do
+              [[ -f "$d" ]] && FOUND_DTBOS+=("$d")
+            done
+            if [[ ${#FOUND_DTBOS[@]} -eq 4 ]]; then
+              python3 "$RUNNER_TEMP/libufdt/utils/src/mkdtboimg.py" create "$AK3_DIR/dtbo.img" --page_size=4096 "${FOUND_DTBOS[@]}"
+              echo "[+] Created dtbo.img with all 4 miatoll variant overlays."
+            else
+              echo "::error::Expected 4 miatoll dtbo overlays, found ${#FOUND_DTBOS[@]}!"
+              exit 1
+            fi
+          fi
+
+          test -f "$AK3_DIR/Image.gz-dtb"
+          if [[ "${{ inputs.build_dtbo }}" == "true" ]]; then
+            test -f "$AK3_DIR/dtbo.img"
+          fi
+
+          STAMP=$(date -u +"%Y%m%d-%H%M")
+          ZIP_NAME="Skynet-17R-miatoll-BakaSU-SUSFS-v2.4.0-VFS-NoMount-${STAMP}.zip"
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          (
+            cd "$AK3_DIR"
+            zip -qr9 "$RUNNER_TEMP/artifacts/${ZIP_NAME}" . -x '.git/*' '.github/*' 'README.md'
+          )
+
+          cp -fp "$GITHUB_WORKSPACE/out/.config" "$RUNNER_TEMP/artifacts/kernel.config"
+          cp -fp "$GITHUB_WORKSPACE/out/include/generated/utsrelease.h" "$RUNNER_TEMP/artifacts/utsrelease.h"
+          cp -fp "$GITHUB_WORKSPACE/out/include/generated/compile.h" "$RUNNER_TEMP/artifacts/compile.h"
+          printf '%s\n' "$LINUX_BANNER_ACTUAL" > "$RUNNER_TEMP/artifacts/proc-version.txt"
+          cp -fp "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/artifacts/build.log"
+
+          ZIP_SHA256=$(sha256sum "$RUNNER_TEMP/artifacts/${ZIP_NAME}" | awk '{print $1}')
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "ZIP_SHA256=${ZIP_SHA256}" >> "$GITHUB_ENV"
+          ls -lh "$RUNNER_TEMP/artifacts/"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: miatoll-skynet-bakasu-susfs-vfs-nomount
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write Build Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Skynet 17R Build Summary (miatoll + VFS NoMount)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Workflow File | \`.github/workflows/build-skynet-vfs-nomount.yml\` |"
+            echo "| Base Source | \`${UPSTREAM_REF}\` (in-repo @ \`${REPO_SHA}\`) |"
+            echo "| Underlying Source Version | \`${KERNEL_FULL_VERSION}\` (untouched) |"
+            echo "| \`SKYNET_UTS_RELEASE\` (\`uname -r\`) | \`${SKYNET_UTS_RELEASE}\` |"
+            echo "| Built \`/proc/version\` (\`linux_banner\`) | \`${LINUX_BANNER_ACTUAL}\` |"
+            echo "| Supported Variants | \`miatoll\`, \`curtana\`, \`joyeuse\`, \`gram\`, \`excalibur\` |"
+            echo "| KernelSU Driver | \`Baka-SU/BakaSU\` @ \`${BAKASU_COMMIT}\` (matches \`BakaSU_v4.2.0-rc3_35285\`) |"
+            echo "| SUSFS Backend | **v2.4.0** (JackA1ltman 4.14 port @ \`${SUSFS_PATCH_COMMIT}\`) — \`CONFIG_KSU_SUSFS_SPOOF_UNAME=n\` |"
+            echo "| VFS NoMount | \`maxsteeel/nomount\` @ \`${NOMOUNT_COMMIT}\` (built-in \`CONFIG_NOMOUNT=y\`, \`CONFIG_KEYS=y\`) |"
+            echo "| Runtime Spoof Script / Module | **None required** (no \`susfs4ksu-module\`, no Mango/5.15 leak) |"
+            echo "| Artifact Name | \`miatoll-skynet-bakasu-susfs-vfs-nomount\` |"
+            echo "| Artifact Zip | \`${ZIP_NAME}\` |"
+            echo "| SHA256 | \`${ZIP_SHA256}\` |"
+            echo ""
+            echo "### Applied Patches"
+            echo "- \`JackA1ltman/NonGKI_Kernel_Build_2nd@${SUSFS_PATCH_COMMIT}\` — \`Patches/Patch/susfs_patch_to_4.14.patch\` + \`Patches/susfs_inline_hook_patches.sh\`"
+            echo "- \`patches/fs-stat-susfs-v2.4.0.patch\` — verbatim hunk #2 re-anchored past \`IS_VENDOR_HIDDEN\` in \`fs/stat.c\`"
+            echo "- \`patches/kernel-sys-susfs-v2.4.0.patch\` — verbatim hunk #4 re-anchored around \`CONFIG_FAKE_UNAME_NONE\` in \`kernel/sys.c\`"
+            echo "- \`patches/fs-read-write-ksu-sys-read-args.patch\` — 3-arg \`ksu_handle_sys_read(fd, &buf, &count)\` for BakaSU"
+            echo "- \`patches/init-version-skynet-17r.patch\` — \`SKYNET_UTS_RELEASE\` \`17S\` -> \`17R\` (\`5.10.357-Skynet-17R-Openela\`)"
+            echo "- \`maxsteeel/nomount@${NOMOUNT_COMMIT}\` — \`kernel/setup.sh\` (0 conflicts, 0 \`.rej\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
